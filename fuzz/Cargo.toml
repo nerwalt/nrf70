@@ -91,3 +91,11 @@ path = "fuzz_targets/sae_password.rs"
 test = false
 doc = false
 bench = false
+
+# The embassy git rev gen3-firmware uses. embassy-net-driver-channel there is still 0.4.0 but has
+# a different API than the crates.io 0.4.0 (buffers come from the stack's packet pool), and the
+# driver is ported to it. Keep in step with gen3-firmware's own [patch.crates-io].
+[patch.crates-io]
+embassy-net-driver-channel = { git = "https://github.com/embassy-rs/embassy.git", rev = "e6b95f7f2ebbde33db0e5afbf9631e6ef452f0af" }
+embassy-sync = { git = "https://github.com/embassy-rs/embassy.git", rev = "e6b95f7f2ebbde33db0e5afbf9631e6ef452f0af" }
+embassy-time = { git = "https://github.com/embassy-rs/embassy.git", rev = "e6b95f7f2ebbde33db0e5afbf9631e6ef452f0af" }

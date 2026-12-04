@@ -179,22 +179,36 @@ impl<'a, BUS: Bus, IN: InputPin + Wait, OUT: OutputPin> Runner<'a, BUS, IN, OUT>
     /// behind it that share its Ethernet header, if they are large: up to [`MAX_TX_AGGREGATION`] go
     /// under one TX token, with one command and one TX done event for all of them (NCS
     /// `tx_cmd_prepare`).
-    pub(crate) async fn send_queued_frames(&mut self, tx_frame: &mut [u32; MTU.div_ceil(4)], len: usize) {
-        if self.ap_hold(tx_frame, len).await {
-            return;
-        }
-        let Some(mut batch) = self.tx_batch_start(tx_frame, len).await else {
-            return;
-        };
-        while let Some(frame) = self.ch.try_tx_buf().filter(|frame| batch.takes(frame)) {
-            let len = frame.len();
-            slice8_mut(tx_frame)[..len].copy_from_slice(frame);
-            self.ch.tx_done();
-            if !self.ap_hold(tx_frame, len).await {
-                self.tx_batch_add(&mut batch, tx_frame, len).await;
+    pub(crate) async fn send_queued_frames(&mut self, tx_frame: &mut [u32; MTU.div_ceil(4)], mut len: usize) {
+        loop {
+            if self.ap_hold(tx_frame, len).await {
+                return;
             }
+            let Some(mut batch) = self.tx_batch_start(tx_frame, len).await else {
+                return;
+            };
+            // Taking a frame off the channel removes it, so one the batch does not take starts the
+            // next batch.
+            let mut next = None;
+            while let Some(frame) = self.ch.try_tx() {
+                if !batch.takes(&frame) {
+                    next = Some(frame);
+                    break;
+                }
+                let len = frame.len();
+                slice8_mut(tx_frame)[..len].copy_from_slice(&frame);
+                drop(frame);
+                if !self.ap_hold(tx_frame, len).await {
+                    self.tx_batch_add(&mut batch, tx_frame, len).await;
+                }
+            }
+            self.tx_batch_send(batch, false, true).await;
+            let Some(frame) = next else {
+                return;
+            };
+            len = frame.len();
+            slice8_mut(tx_frame)[..len].copy_from_slice(&frame);
         }
-        self.tx_batch_send(batch, false, true).await;
     }
 
     /// Starts a batch with `len` bytes of `frame`: takes a TX token and writes the frame to its
@@ -328,12 +342,20 @@ impl<'a, BUS: Bus, IN: InputPin + Wait, OUT: OutputPin> Runner<'a, BUS, IN, OUT>
         if rx.ethertype == ETHERTYPE_EAPOL {
             return wpa2::RxEapol::copy(&rx);
         }
-        let Some(out) = self.ch.try_rx_buf() else {
+        let Some(mut out) = self.ch.try_rx_buf() else {
             debug!("RX frame dropped, embassy-net has no buffer free");
             return None;
         };
-        match rx.write_ethernet(out) {
-            Some(n) => self.ch.rx_done(n),
+        // Expose the whole space behind the stack's headroom, write the frame, then trim to it.
+        let room = out.capacity() - out.headroom();
+        out.set_len(room);
+        match rx.write_ethernet(&mut out) {
+            Some(n) => {
+                out.set_len(n);
+                if self.ch.try_rx(out).is_err() {
+                    debug!("RX frame dropped, embassy-net inbound queue full");
+                }
+            }
             None => warn!("RX frame of {} bytes too long for embassy-net", len),
         }
         None

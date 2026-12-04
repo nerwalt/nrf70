@@ -101,7 +101,7 @@ const MAX_EVENT_LEN: usize = 4096;
 /// `static`, for example a `StaticCell`.
 pub struct State {
     shared: Shared,
-    ch: ch::State<MTU, 4, 4>,
+    ch: ch::State<4, 4>,
     /// Where the runner reads the RPU's events. It lives here, once, rather than in the runner's
     /// future, where each wait for an event had a buffer of its own.
     events: [u32; MAX_EVENT_LEN / 4],
@@ -134,7 +134,7 @@ impl Default for State {
 }
 
 /// The network device that embassy-net runs on.
-pub type NetDriver<'a> = ch::Device<'a, MTU>;
+pub type NetDriver<'a> = ch::Device<'a>;
 
 /// Board settings, which the nRF Connect SDK takes from the devicetree and Kconfig. [`Config::new`]
 /// makes them from the board's TX power ceilings, and the `with_` methods change the others:
@@ -248,7 +248,7 @@ where
     IN: InputPin + Wait,
     OUT: OutputPin,
 {
-    let (ch_runner, device) = ch::new(&mut state.ch, ch::driver::HardwareAddress::Ethernet([0; 6]));
+    let (ch_runner, device) = ch::new(&mut state.ch, ch::driver::HardwareAddress::Ethernet([0; 6]), MTU);
     let state_ch = ch_runner.state_runner();
 
     let runner = Runner {
@@ -334,7 +334,7 @@ fn parse_event(buf: &[u8]) -> Event<'_> {
 /// The part of the driver that owns the chip: it carries the frames, and does what [`Control`]
 /// asks.
 pub struct Runner<'a, BUS: Bus, IN: InputPin + Wait, OUT: OutputPin> {
-    ch: ch::Runner<'a, MTU>,
+    ch: ch::Runner<'a>,
     state_ch: ch::StateRunner<'a>,
     shared: &'a Shared,
 
@@ -529,7 +529,7 @@ impl<'a, BUS: Bus, IN: InputPin + Wait, OUT: OutputPin> Runner<'a, BUS, IN, OUT>
             };
             let tx = async {
                 if can_tx {
-                    ch.tx_buf().await
+                    ch.tx().await
                 } else {
                     core::future::pending().await
                 }
@@ -539,9 +539,10 @@ impl<'a, BUS: Bus, IN: InputPin + Wait, OUT: OutputPin> Runner<'a, BUS, IN, OUT>
             match select3(shared.requests.receive(), tx, irq).await {
                 Either3::First(request) => self.handle_request(&request).await,
                 Either3::Second(frame) => {
+                    // Copy the frame out and drop it right away, giving the buffer back to the stack.
                     let len = frame.len();
-                    slice8_mut(&mut tx_frame)[..len].copy_from_slice(frame);
-                    self.ch.tx_done();
+                    slice8_mut(&mut tx_frame)[..len].copy_from_slice(&frame);
+                    drop(frame);
                     self.send_queued_frames(&mut tx_frame, len).await;
                 }
                 Either3::Third(_) => {}
